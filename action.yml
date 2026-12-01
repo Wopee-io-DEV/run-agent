@@ -595,10 +595,36 @@ runs:
           exit 0
         fi
         # mv, not cp: the work dir is a RAM-backed tmpfs, and the trace can be hundreds of MB.
-        DEST="${RUNNER_TEMP}/trace-${UUID}-a${GITHUB_RUN_ATTEMPT:-1}.zip"
+        NAME="trace-${UUID}-a${GITHUB_RUN_ATTEMPT:-1}.zip"
+        DEST="${RUNNER_TEMP}/${NAME}"
         mv "$TRACE" "$DEST"
+        echo "name=$NAME" >> "$GITHUB_OUTPUT"
+
+        # GitHub Enterprise Server refuses upload-artifact v4+, so a GHES tenant's mirror runs
+        # this action with v3, which has no `archive: false`: it would upload the file inside a
+        # zip, and the download would be a zip of the trace that Trace Viewer cannot open. There
+        # the trace goes up unpacked, so the zip GHES builds on download IS the trace. The test is
+        # the one upload-artifact itself uses to refuse (toolkit isGhes): any host but
+        # github.com, *.ghe.com and *.localhost.
+        HOST=$(printf '%s' "${GITHUB_SERVER_URL:-https://github.com}" | sed -E 's#^[A-Za-z]+://##; s#[:/].*$##' | tr '[:upper:]' '[:lower:]')
+        case "$HOST" in
+          github.com|*.ghe.com|*.localhost) ;;
+          *)
+            DIR="${RUNNER_TEMP}/trace-${UUID}-unpacked"
+            unpack() { rm -rf "$DIR" && mkdir -p "$DIR" && "$@" && [ -n "$(ls -A "$DIR")" ]; }
+            if unpack unzip -q "$DEST" -d "$DIR" 2>/dev/null \
+              || unpack python3 -m zipfile -e "$DEST" "$DIR" 2>/dev/null; then
+              rm -f "$DEST"
+              echo "path=$DIR" >> "$GITHUB_OUTPUT"
+              echo "Staged $(du -sh "$DIR" | cut -f1) trace unpacked for GHES as $NAME"
+              exit 0
+            fi
+            rm -rf "$DIR"
+            echo "::warning::Could not unpack the trace; it uploads zipped, so unzip the download once before opening it"
+            ;;
+        esac
         echo "path=$DEST" >> "$GITHUB_OUTPUT"
-        echo "Staged $(du -h "$DEST" | cut -f1) trace as $(basename "$DEST")"
+        echo "Staged $(du -h "$DEST" | cut -f1) trace as $NAME"
 
     - name: Upload Playwright trace
       if: always() && steps.stage-trace.outputs.path != ''
@@ -608,6 +634,9 @@ runs:
       continue-on-error: true
       uses: actions/upload-artifact@v7
       with:
+        # The name the api looks the trace up by. v7 with `archive: false` takes the file's
+        # name instead (the same string); v3 on GHES has no `archive` and needs it spelled out.
+        name: ${{ steps.stage-trace.outputs.name }}
         path: ${{ steps.stage-trace.outputs.path }}
         archive: false
         if-no-files-found: ignore
