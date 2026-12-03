@@ -404,12 +404,12 @@ runs:
         fi
         echo "::endgroup::"
 
-    # Also for a headless run that holds a Kerberos ticket. pw-agent's own headless
-    # browser (Playwright's headless shell, on a new browser context) froze on the first
-    # Negotiate challenge of a real AD sign-in: the first navigation never reached
-    # domcontentloaded, and the browser stopped answering within 30 s, so every
-    # headless test ended incomplete while interactive runs of the same tests passed.
-    # Such a run now drives this same Chrome, on its prepared profile, over CDP.
+    # Also for a headless run that holds a Kerberos ticket. On a bank's AD-protected app,
+    # pw-agent's own headless browser (Playwright's headless shell, on a new browser
+    # context) froze on the first navigation, with or without a ticket: it never reached
+    # domcontentloaded and stopped answering within 30 s, so every headless test ended
+    # incomplete, while interactive runs of the same tests, on this Chrome, passed. Such a
+    # run now drives this same Chrome, on its prepared profile, over CDP.
     - name: Start Chrome with CDP
       if: env.AGENT_MODE == 'interactive' || env.KRB5CCNAME != ''
       shell: bash

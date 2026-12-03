@@ -48,9 +48,10 @@ account). Unset, the step is skipped.
 With a ticket, headless runs also use the full Chrome this action starts for
 interactive runs, on a profile prepared by `wopee-kerberos chrome-profile`, and
 the agent attaches to it over CDP (`DEVTOOLS_URL=http://127.0.0.1:9222`, no
-live viewer). pw-agent's own headless browser froze on the first Negotiate
-challenge of a real AD sign-in, so every headless test ended incomplete while
-interactive runs of the same tests passed.
+live viewer). On a bank's AD-protected app, pw-agent's own headless browser
+froze on the first navigation, with or without a ticket, so every headless test
+ended incomplete while interactive runs of the same tests, on this Chrome,
+passed.
 
 Values of variables whose names look secret (`PASS`, `PWD`, `SECRET`, `TOKEN`,
 `CREDENTIAL`, `PRIVATE`, `KEYTAB`, `…_KEY`) are masked before they enter the
