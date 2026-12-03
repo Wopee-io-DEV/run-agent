@@ -14,8 +14,9 @@ anyway. If `xvfb-run` is missing the agent simply runs headless.
 (Kerberos/NTLM) SSO. Set it as a project or suite variable in
 Commander (it arrives in `client_payload.env`) or in the project repo's
 `.github/workflows/.env` (loaded after the payload, so it wins). Interactive
-runs pass it to the Chrome this action starts; headless runs leave it to
-pw-agent, which gives it to its own browser. Unset, nothing changes.
+runs, and headless runs with a Kerberos ticket, pass it to the Chrome this
+action starts; other headless runs leave it to pw-agent, which gives it to its
+own browser. Unset, nothing changes.
 
 ## Kerberos (Windows SSO)
 
@@ -43,6 +44,13 @@ one `kinit` (no retry, so parallel runs cannot lock the account), then
 The runner host needs TCP 88 to the realm's KDCs. A failed sign-in fails the
 job with the reason (KDC unreachable, wrong password, expired or locked
 account). Unset, the step is skipped.
+
+With a ticket, headless runs also use the full Chrome this action starts for
+interactive runs, on a profile prepared by `wopee-kerberos chrome-profile`, and
+the agent attaches to it over CDP (`DEVTOOLS_URL=http://127.0.0.1:9222`, no
+live viewer). pw-agent's own headless browser froze on the first Negotiate
+challenge of a real AD sign-in, so every headless test ended incomplete while
+interactive runs of the same tests passed.
 
 Values of variables whose names look secret (`PASS`, `PWD`, `SECRET`, `TOKEN`,
 `CREDENTIAL`, `PRIVATE`, `KEYTAB`, `…_KEY`) are masked before they enter the
