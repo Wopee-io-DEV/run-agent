@@ -232,8 +232,8 @@ runs:
     # switches it off. The runtime image's wopee-kerberos picks the account for this test,
     # does one kinit (no retry: parallel runs would lock the account) and hands
     # KRB5_CONFIG, KRB5CCNAME, the --auth-server-allowlist switch and every
-    # KERBEROS_PASSWORD* blanked to every later step — the interactive Chrome below and
-    # the headless fixture in "Run agent" both inherit the ticket. Unset: skipped entirely.
+    # KERBEROS_PASSWORD* blanked to every later step. With a ticket, interactive and
+    # headless runs both use the Chrome started below. Unset: skipped entirely.
     - name: Kerberos sign-in
       if: env.KERBEROS_PRINCIPAL != '' || env.KERBEROS_ACCOUNTS != ''
       shell: bash
@@ -404,10 +404,21 @@ runs:
         fi
         echo "::endgroup::"
 
+    # Also for a headless run that holds a Kerberos ticket. On a bank's AD-protected app,
+    # pw-agent's own headless browser (Playwright's headless shell, on a new browser
+    # context) froze on the first navigation, with or without a ticket: it never reached
+    # domcontentloaded and stopped answering within 30 s, so every headless test ended
+    # incomplete, while interactive runs of the same tests, on this Chrome, passed. Such a
+    # run now drives this same Chrome, on its prepared profile, over CDP.
     - name: Start Chrome with CDP
-      if: env.AGENT_MODE == 'interactive'
+      if: env.AGENT_MODE == 'interactive' || env.KRB5CCNAME != ''
       shell: bash
       run: |
+        if [ "${AGENT_MODE:-}" != "interactive" ] && ! command -v chrome >/dev/null 2>&1; then
+          echo "::warning::Kerberos run without a full Chrome on this runner image; the agent's own headless browser is used."
+          exit 0
+        fi
+
         # Full Chrome has the password manager's browser UI. After a login whose password
         # is on a breach list, its "change your password" dialog opens outside the page and
         # swallows every real mouse click for the rest of the run, while each click still
@@ -462,6 +473,18 @@ runs:
         curl -s http://127.0.0.1:9222/json/version || echo "could not read /json/version"
         echo
         echo "::endgroup::"
+
+        # Headless with Kerberos: no live viewer and no session proxy, so the agent attaches
+        # to Chrome directly and uses its default profile, the one prepared above. A new
+        # context would be off the record, where Chrome sends no Kerberos ticket.
+        if [ "${AGENT_MODE:-}" != "interactive" ]; then
+          if curl -sf http://127.0.0.1:9222/json/version >/dev/null; then
+            echo "DEVTOOLS_URL=http://127.0.0.1:9222" >> "$GITHUB_ENV"
+            echo "Kerberos: the headless run drives this Chrome over CDP"
+          else
+            echo "::warning::Chrome did not start (see /tmp/chrome.out); the agent's own headless browser is used."
+          fi
+        fi
 
     - name: Register browser session with API relay
       if: env.AGENT_MODE == 'interactive'
