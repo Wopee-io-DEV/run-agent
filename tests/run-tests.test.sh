@@ -27,7 +27,7 @@ echo "agent performs $uuid"
 echo "report of $uuid" > "$results/report.md"
 echo "trace of $uuid" > "$results/Agent-flow/trace.zip"
 confirm() { touch "$results/.wopee-postprocess-ok"; }
-next() { cp "$SCENARIO/$1.json" "$results/.wopee-next-run.json"; confirm; }
+next() { cp "$SCENARIO/$1.json" "$WOPEE_NEXT_RUN_FILE"; confirm; }
 . "$SCENARIO/$uuid.sh"
 AGENT
 
@@ -127,6 +127,7 @@ run_job
 check "keeps the agent's exit code" is "$CODE" 3
 check "leaves the results in place" has "$SCENARIO/agent/test-results/report.md" "report of first"
 check "sends nothing" is "$(ls "$SCENARIO/requests")" ""
+check "does not offer the agent another test" is "$(env_of first WOPEE_NEXT_RUN_FILE)" ""
 check "saves no environment" not test -e "$SCENARIO/tmp/wopee-job"
 
 scenario "Three tests share a job"
@@ -153,6 +154,7 @@ check "lets the repo's .env win" is "$(env_of second FROM_FILE)" "file"
 check "lists the custom variables" is "$(env_of second WOPEE_CUSTOM_VARIABLE_KEYS)" "MULTI,FROM_FILE,FILE_TOKEN"
 check "lists only the third test's own" is "$(env_of third WOPEE_CUSTOM_VARIABLE_KEYS)" "FROM_FILE,FILE_TOKEN"
 check "sets the test's ids" is "$(env_of third WOPEE_USER_STORY_ID)/$(env_of third WOPEE_TEST_CASE_ID)/$(env_of third WOPEE_SUITE_UUID)" "US-third/TC-third/suite"
+check "offers every test to ask for another" is "$(env_of third WOPEE_NEXT_RUN_FILE)" "$(env_of first WOPEE_NEXT_RUN_FILE)"
 check "keeps the job token" is "$(env_of third WOPEE_JOB_TOKEN)" "job-token"
 check "does not update the agent again" is "$(env_of first WOPEE_AGENT_AUTO_UPDATE)$(env_of second WOPEE_AGENT_AUTO_UPDATE)" "false"
 check "masks the second test's secret" has "$SCENARIO/output" '::add-mask::second "secret"'
@@ -219,7 +221,7 @@ payload first "$JOB_ENV" > "$SCENARIO/first.json"
 printf 'KERBEROS_PRINCIPAL=user@REALM\n' > "$SCENARIO/repo/.github/workflows/.env"
 echo 'confirm' > "$SCENARIO/first.sh"
 run_job
-check "gives the agent no token to ask with" is "$(env_of first WOPEE_JOB_TOKEN)" ""
+check "does not offer the agent another test" is "$(env_of first WOPEE_JOB_TOKEN)$(env_of first WOPEE_NEXT_RUN_FILE)" ""
 
 scenario "The next test cannot be read"
 payload first "$JOB_ENV" > "$SCENARIO/first.json"

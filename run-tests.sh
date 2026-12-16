@@ -3,9 +3,10 @@
 # the agent reports its verdict, the api may answer with the next queued test instead of starting a
 # job for it, and this script performs that one too, until there is no more.
 #
-# The agent leaves such a test in test-results/.wopee-next-run.json: the dispatch payload the test
-# would have got. The file also means that the agent's own report has reached Wopee. Each test gets a
-# new agent process and an environment without the variables of the test before it.
+# The agent leaves such a test in the file named by WOPEE_NEXT_RUN_FILE, which also tells it that
+# this action can perform one: the dispatch payload the test would have got. The file also means that
+# the agent's own report has reached Wopee. Each test gets a new agent process and an environment
+# without the variables of the test before it.
 #
 # When all tests are over, the folders hold what the job's FIRST test left, as after a job with one
 # test: the steps that follow upload its trace and report, and see that it needs no closing.
@@ -36,6 +37,7 @@ if [ "${AGENT_MODE:-}" = "interactive" ] \
 fi
 __token="${WOPEE_JOB_TOKEN:-}"
 __max_tests="${WOPEE_JOB_MAX_TESTS:-}"
+if [ -n "$__token" ]; then export WOPEE_NEXT_RUN_FILE="$__next_run"; else unset WOPEE_NEXT_RUN_FILE; fi
 
 close_run() {
   bash "$__action_dir/post-process-fallback.sh" "$@" \
@@ -152,7 +154,8 @@ take_next_test() {
   mv "$__next" "$__event"
   switch_test_env "$__event"
   # The job's own settings: its token, and the agent version it started with.
-  export WOPEE_JOB_TOKEN="$__token" WOPEE_JOB_MAX_TESTS="$__max_tests" WOPEE_AGENT_AUTO_UPDATE=false
+  export WOPEE_JOB_TOKEN="$__token" WOPEE_JOB_MAX_TESTS="$__max_tests" \
+    WOPEE_NEXT_RUN_FILE="$__next_run" WOPEE_AGENT_AUTO_UPDATE=false
 }
 
 [ -z "$__token" ] || echo "This job may perform up to $__max_tests Strict tests, one after another."
