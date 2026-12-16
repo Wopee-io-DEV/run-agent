@@ -3,9 +3,10 @@
 # error: true, so the run settles and a sequential queue moves on (or stops, when the
 # project's stopQueueOnFailure says so).
 #
-# Two callers:
+# Three callers:
 #   - the "Post-process suites if agent did not run" step, after the agent step failed;
-#   - the agent step's SIGINT/SIGTERM trap, with --cancelled. On a cancel or timeout the
+#   - run-tests.sh, after a test that was handed to this job failed the same way;
+#   - the SIGINT/SIGTERM trap of run-tests.sh, with --cancelled. On a cancel or timeout the
 #     runner skips the remaining composite steps, and SIGKILLs the step about 10 s after
 #     its first signal, so the request gets one short try.
 set -euo pipefail
@@ -108,6 +109,11 @@ result was confirmed. The run is therefore recorded as INCOMPLETE: it establishe
 about the application under test, in either direction."
   fi
 
+  # Names the run itself: two runs of a suite can share an identifier. Only with a job token,
+  # because an api that sends none does not know this field and would refuse the whole request.
+  EXECUTED_TEST_CASE_UUID=""
+  [ -z "${WOPEE_JOB_TOKEN:-}" ] || EXECUTED_TEST_CASE_UUID="${WOPEE_EXECUTED_TEST_CASE_UUID:-}"
+
   JSON_PAYLOAD="$(jq -n \
     --arg query "$QUERY_AGENT" \
     --arg projectUuid "${WOPEE_PROJECT_UUID:-}" \
@@ -118,10 +124,11 @@ about the application under test, in either direction."
     --arg agentLog "$AGENT_LOG_JSON" \
     --arg codeSteps "$CODE_STEPS_TEXT" \
     --argjson error "$ERROR_FLAG" \
+    --arg executedTestCaseUuid "$EXECUTED_TEST_CASE_UUID" \
     '{
       query: $query,
       variables: {
-        input: {
+        input: ({
           error: $error,
           projectUuid: $projectUuid,
           suiteUuid: $suiteUuid,
@@ -130,7 +137,7 @@ about the application under test, in either direction."
           agentReportStatus: $agentReportStatus,
           agentLog: $agentLog,
           codeSteps: $codeSteps
-        }
+        } + (if $executedTestCaseUuid == "" then {} else {executedTestCaseUuid: $executedTestCaseUuid} end))
       }
     }'
   )"
