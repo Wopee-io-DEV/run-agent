@@ -147,14 +147,9 @@ runs:
         . "${GITHUB_ACTION_PATH}/test-env.sh"
         load_workflow_env
 
-    - name: Install dependencies
-      # Project node_modules only. No `npx playwright install` here on purpose: agent
-      # runs execute pw-agent out of WOPEE_AGENT_WORK_DIR with the image-baked browsers
-      # (PLAYWRIGHT_BROWSERS_PATH), never the project's Playwright — downloading the
-      # project's browser build burned ~1.2 GB of /tmp tmpfs per run for nothing.
-      shell: bash
-      run: |
-        npm install --prefer-offline --no-audit
+    # The project's own npm packages are not installed: the agent runs out of
+    # WOPEE_AGENT_WORK_DIR with its own packages and the image's browsers, and reads only
+    # files of the checkout's `data` folder.
 
     - name: Set analysis suite parameters & test case to run
       shell: bash
@@ -275,8 +270,11 @@ runs:
         echo "::endgroup::"
 
         echo "::group::Playwright browsers"
-        echo "project: $(npx playwright --version 2>/dev/null || echo 'playwright CLI not available')"
-        echo "agent:   $(cd "$WORK_DIR" 2>/dev/null && npx --no-install playwright --version 2>/dev/null || echo 'unknown')"
+        # Read from the files: `npx playwright --version` takes over half a second a time.
+        PROJECT_PW=$(jq -r '.dependencies["@playwright/test"] // .devDependencies["@playwright/test"] // "n/a"' package.json 2>/dev/null || echo 'unknown')
+        AGENT_PW=$(jq -r '.version // "n/a"' "$WORK_DIR/node_modules/playwright/package.json" 2>/dev/null || echo 'unknown')
+        echo "project (package.json): $PROJECT_PW"
+        echo "agent (installed):      $AGENT_PW"
         BROWSERS_DIR="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}"
         ls -la "$BROWSERS_DIR" 2>/dev/null || echo "No browsers at $BROWSERS_DIR"
         # WHICH binary interactive mode actually drives. In interactive runs the
@@ -303,8 +301,8 @@ runs:
           --arg head "$(git -C "$WORK_DIR" rev-parse HEAD 2>/dev/null || echo 'unknown')" \
           --arg lockfile_sha "$(sha256sum "$WORK_DIR/package-lock.json" 2>/dev/null | cut -d' ' -f1 || echo 'unknown')" \
           --arg pkg_version "$(jq -r '.version // "n/a"' "$WORK_DIR/package.json" 2>/dev/null || echo 'unknown')" \
-          --arg pw_version "$(npx playwright --version 2>/dev/null || echo 'unknown')" \
-          --arg agent_pw_version "$(cd "$WORK_DIR" 2>/dev/null && npx --no-install playwright --version 2>/dev/null || echo 'unknown')" \
+          --arg pw_version "$PROJECT_PW" \
+          --arg agent_pw_version "$AGENT_PW" \
           --arg host_uptime "$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 'unknown')" \
           --arg container_started "$(stat -c '%y' /proc/1 2>/dev/null || echo 'unknown')" \
           --arg container_age_sec "$(( $(date +%s) - $(stat -c '%Y' /proc/1 2>/dev/null || echo 0) ))" \
