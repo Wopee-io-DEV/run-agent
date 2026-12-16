@@ -56,3 +56,18 @@ passed.
 Values of variables whose names look secret (`PASS`, `PWD`, `SECRET`, `TOKEN`,
 `CREDENTIAL`, `PRIVATE`, `KEYTAB`, `…_KEY`) are masked before they enter the
 job environment, from `client_payload.env` and from `.github/workflows/.env`.
+
+## Several tests in one job
+
+A headless Strict test of a sequential run can be followed by more tests in the
+same job, which saves starting a job for each. When the agent reports its
+verdict, the api may answer with the next queued test; `run-tests.sh` then runs
+the agent again for it, as a new process and without the variables of the test
+before. Each test's log, and the trace of each test after the first, is sent to
+Wopee as the test ends, with secret values hidden. If the agent crashes or the
+job is cancelled, the test that was running is the one that is closed.
+
+The api decides whether a job may do this: without `WOPEE_JOB_TOKEN` in the
+payload, a job runs its one test. Runs with Kerberos always have their own job.
+
+Test the scripts with `bash tests/run-tests.test.sh` (needs `jq`).
