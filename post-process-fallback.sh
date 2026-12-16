@@ -8,7 +8,7 @@
 #   - run-tests.sh, after a test that was handed to this job failed the same way;
 #   - the SIGINT/SIGTERM trap of run-tests.sh, with --cancelled. On a cancel or timeout the
 #     step above may not run, and the runner SIGKILLs the agent step about 10 s after its
-#     first signal, so the request gets one short try.
+#     first signal, so all its requests together get a short budget (see CANCEL_DEADLINE).
 set -euo pipefail
 
 CANCELLED=false
@@ -68,6 +68,7 @@ if [ -n "${WOPEE_USER_STORY_ID:-}" ] && [ -n "${WOPEE_TEST_CASE_ID:-}" ]; then
 fi
 
 if [ "$(jq -r '.action // empty' "$GITHUB_EVENT_PATH")" = "crawl" ] || [ "$HAS_IDENTIFIER" != "true" ]; then
+  MUTATION=postProcessAnalysisSuite
   JSON_PAYLOAD="$(jq -n \
     --arg query "$QUERY_ANALYSIS" \
     --arg projectUuid "${WOPEE_PROJECT_UUID:-}" \
@@ -89,6 +90,7 @@ if [ "$(jq -r '.action // empty' "$GITHUB_EVENT_PATH")" = "crawl" ] || [ "$HAS_I
     }'
   )"
 else
+  MUTATION=postProcessAgentSuite
   # A test-case run that ended before its result reached Wopee has no verdict: INCOMPLETE,
   # not a failure of the product. The analysis branch above keeps FAILED —
   # postProcessAnalysisSuite gates on it. Mirrors pw-agent's pool fallback:
@@ -109,10 +111,13 @@ result was confirmed. The run is therefore recorded as INCOMPLETE: it establishe
 about the application under test, in either direction."
   fi
 
-  # Names the run itself: two runs of a suite can share an identifier. Only with a job token,
-  # because an api that sends none does not know this field and would refuse the whole request.
-  EXECUTED_TEST_CASE_UUID=""
-  [ -z "${WOPEE_JOB_TOKEN:-}" ] || EXECUTED_TEST_CASE_UUID="${WOPEE_EXECUTED_TEST_CASE_UUID:-}"
+  # Names the run and the GitHub attempt it closes (backlog#5394). Two runs of a suite can share
+  # an identifier, and the api keeps a verdict this attempt already stored but closes a re-run's
+  # (backlog#5385). An api that does not know a field yet refuses it: see the resend below.
+  EXECUTED_TEST_CASE_UUID="${WOPEE_EXECUTED_TEST_CASE_UUID:-}"
+  RUN_FIELDS_JSON="$(jq -n --arg runId "${GITHUB_RUN_ID:-}" --arg attempt "${GITHUB_RUN_ATTEMPT:-}" '
+    (if $runId == "" then {} else {githubRunId: $runId} end)
+    + (if ($attempt | test("^[1-9][0-9]*$")) then {githubRunAttempt: ($attempt | tonumber)} else {} end)')"
 
   JSON_PAYLOAD="$(jq -n \
     --arg query "$QUERY_AGENT" \
@@ -125,6 +130,7 @@ about the application under test, in either direction."
     --arg codeSteps "$CODE_STEPS_TEXT" \
     --argjson error "$ERROR_FLAG" \
     --arg executedTestCaseUuid "$EXECUTED_TEST_CASE_UUID" \
+    --argjson runFields "$RUN_FIELDS_JSON" \
     '{
       query: $query,
       variables: {
@@ -137,44 +143,108 @@ about the application under test, in either direction."
           agentReportStatus: $agentReportStatus,
           agentLog: $agentLog,
           codeSteps: $codeSteps
-        } + (if $executedTestCaseUuid == "" then {} else {executedTestCaseUuid: $executedTestCaseUuid} end))
+        } + (if $executedTestCaseUuid == "" then {} else {executedTestCaseUuid: $executedTestCaseUuid} end)
+          + $runFields)
       }
     }'
   )"
 fi
 
-if [ "$CANCELLED" = "true" ]; then
-  # One try that ends before the SIGKILL. A timeout here does not undo the close:
-  # the api finishes a request the client stopped waiting for.
-  CURL_TIMING=(--max-time 4)
-else
-  CURL_TIMING=(--max-time 30 --retry 3 --retry-delay 2)
-fi
+# On a cancel, every request together gets under 5 s (SECONDS counts whole seconds, so 4 here),
+# which ends before the runner's SIGKILL (7.5 s after its SIGINT, then 2.5 s after its SIGTERM)
+# with time left for run-tests.sh to put the results back. A timeout does not undo the close: the
+# api finishes a request the client stopped waiting for.
+CANCEL_DEADLINE=$((SECONDS + 4))
 
 post_fallback() {
+  local timing=(--max-time 30 --retry 3 --retry-delay 2)
+  if [ "$CANCELLED" = "true" ]; then
+    local left=$((CANCEL_DEADLINE - SECONDS))
+    if [ "$left" -lt 1 ]; then
+      echo "No time left before the runner stops the job; the run reconciler will close the run" >&2
+      return 1
+    fi
+    timing=(--max-time "$left")
+  fi
+  # The answer goes to a file: curl writes every retried attempt's body to stdout, so a gateway's
+  # HTML 502 before a successful retry would make the answer unreadable; the file holds only the
+  # last attempt's.
+  local body code=0
+  body="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/wopee-close.XXXXXX")"
   curl --fail-with-body --silent --show-error \
-    --request POST "${CURL_TIMING[@]}" \
+    --request POST "${timing[@]}" \
     --header "content-type: application/json" \
     --header "api_key: ${WOPEE_API_KEY}" \
     --header "x-api-key: ${WOPEE_API_KEY}" \
     --url "${WOPEE_API_URL}" \
-    --data "$1"
+    --output "$body" \
+    --data "$1" || code=$?
+  cat "$body"
+  rm -f "$body"
+  return "$code"
 }
 
-if [ "$RUN_FAILURE_JSON" = "null" ]; then
-  post_fallback "$JSON_PAYLOAD"
-else
+PAYLOAD="$JSON_PAYLOAD"
+if [ "$RUN_FAILURE_JSON" != "null" ]; then
   echo "Sending the run's recorded failure reason: $(jq -r .failureKind <<< "$RUN_FAILURE_JSON")"
-  PAYLOAD_WITH_FAILURE="$(jq -c --argjson failure "$RUN_FAILURE_JSON" '.variables.input += $failure' <<< "$JSON_PAYLOAD")"
-  # An api that predates these fields rejects them, and with them the whole
-  # fallback — the run would never settle. Resend without them, as pw-agent does.
-  if RESPONSE="$(post_fallback "$PAYLOAD_WITH_FAILURE")" && ! grep -q 'failureKind' <<< "$RESPONSE"; then
-    echo "$RESPONSE"
-  elif grep -q 'failureKind' <<< "${RESPONSE:-}"; then
-    echo "API does not accept failureKind yet — resending the fallback without it"
-    post_fallback "$JSON_PAYLOAD"
-  else
+  PAYLOAD="$(jq -c --argjson failure "$RUN_FAILURE_JSON" '.variables.input += $failure' <<< "$PAYLOAD")"
+fi
+
+# An api that predates a field refuses it, and with it the whole fallback: the run would never
+# settle. Resend without each field it names as unknown, as pw-agent does. Only the fields this
+# script may leave out; any other refusal fails the step. So does an answer that is not a
+# successful close, which comes with HTTP 200: GraphQL errors, no result, or an api that caught an
+# error. postProcessAgentSuite closes with postProcessing true. postProcessAnalysisSuite answers
+# postProcessing false and no errorMessage for a failed crawl it closed, so there only an
+# errorMessage counts as a failure. A failure here means the api did not confirm the close, not
+# that the run is still open: the api also answers an error after it closed the run.
+# An api older than 5.154 also refuses the INCOMPLETE status itself: there, set
+# DISABLE_INCOMPLETE_VERDICT=true.
+OPTIONAL_FIELDS=" failureKind failureDetail executedTestCaseUuid githubRunId githubRunAttempt "
+while :; do
+  if RESPONSE="$(post_fallback "$PAYLOAD")"; then SENT=true; else SENT=false; fi
+  UNKNOWN=""
+  # graphql-js names each field it refuses, one error per field, either as unknown:
+  #   Field "githubRunAttempt" is not defined by type "PostProcessAgentSuiteInput".
+  # or for a value it does not know (a failure kind newer than the api):
+  #   Variable "$input" got invalid value "NEW_KIND" at "input.failureKind"; Value ... does not exist ...
+  # `|| true`: no match is no error, also where errexit reaches command substitutions.
+  for FIELD in $( { grep -oE 'Field \\?"[A-Za-z]+\\?" is not defined by type' <<< "${RESPONSE:-}" \
+                     | sed -E 's/^Field \\?"([A-Za-z]+).*/\1/' || true
+                   grep -oE 'at \\?"input\.[A-Za-z]+\\?"' <<< "${RESPONSE:-}" \
+                     | sed -E 's/^at \\?"input\.([A-Za-z]+).*/\1/' || true; } | sort -u); do
+    case "$OPTIONAL_FIELDS" in *" $FIELD "*) ;; *) continue ;; esac
+    if jq -e --arg f "$FIELD" '.variables.input | has($f)' <<< "$PAYLOAD" > /dev/null; then
+      UNKNOWN="$UNKNOWN $FIELD"
+    fi
+  done
+  # failureDetail goes with failureKind: an api that does not know one does not know the other.
+  case "$UNKNOWN" in
+    *" failureDetail"*) ;;
+    *" failureKind"*)
+      if jq -e '.variables.input | has("failureDetail")' <<< "$PAYLOAD" > /dev/null; then
+        UNKNOWN="$UNKNOWN failureDetail"
+      fi ;;
+  esac
+  if [ -z "$UNKNOWN" ]; then
     echo "${RESPONSE:-}"
+    if [ "$SENT" = "true" ] && jq -e --arg m "$MUTATION" '
+        ((.errors // []) | length) == 0
+        and (.data[$m] | type) == "object"
+        and (.data[$m].postProcessing == true
+             or ($m == "postProcessAnalysisSuite" and .data[$m].errorMessage == null))' \
+      <<< "${RESPONSE:-}" > /dev/null 2>&1; then
+      exit 0
+    fi
     exit 1
   fi
-fi
+  for FIELD in $UNKNOWN; do
+    # failureDetail goes with failureKind, whose field or value the api refused: one message.
+    case "$FIELD$UNKNOWN " in
+      "failureDetail"*" failureKind "*) ;;
+      "failureKind"*" failureDetail "*) echo "API does not accept failureKind yet; resending the fallback without it and its detail" ;;
+      *) echo "API does not accept $FIELD yet; resending the fallback without it" ;;
+    esac
+    PAYLOAD="$(jq -c --arg f "$FIELD" 'del(.variables.input[$f])' <<< "$PAYLOAD")"
+  done
+done
