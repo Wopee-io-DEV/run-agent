@@ -27,6 +27,7 @@ __log="$__job_dir/test.log"
 __event="$GITHUB_EVENT_PATH"
 __first_test="${WOPEE_EXECUTED_TEST_CASE_UUID:-}"
 __uploads=()
+__agent=""
 
 # A Windows sign-in is made once, for the job's first test, and an interactive run has its viewer:
 # neither can be followed by another test. Without the token the agent does not ask for one.
@@ -44,16 +45,23 @@ close_run() {
     || echo "⚠️ Closing the run in Wopee failed; the run reconciler will close it"
 }
 
-# On cancellation/timeout, the runner signals this step (SIGINT, then SIGTERM)
-# and skips the remaining composite steps, even `if: always()` ones. The
-# fallback step never runs then, so the trap sends the same close.
+# On cancellation/timeout, the runner signals this step (SIGINT, then SIGTERM), and the remaining
+# steps may or may not run. So the trap closes the running test itself, and leaves the folders to the
+# steps as a finished job does: they know only the job's first test.
 cancel_run() {
   # SIGTERM follows SIGINT while the request may still be in flight; one close is enough.
   trap '' SIGINT SIGTERM
   echo "⚠️ Agent process terminated — closing the run in Wopee..."
+  # The runner ends the agent only after the job's last step; until then it would go on writing to
+  # the folders that are moved here.
+  if [ -n "$__token" ] && [ -n "$__agent" ]; then kill -KILL -- "-$__agent" 2>/dev/null; fi
   # The agent may have just received the next test: then that one is the running test.
   [ ! -f "$__next_run" ] || take_next_test || true
   close_run --cancelled
+  if [ -d "$__kept" ]; then
+    keep_results "$WOPEE_EXECUTED_TEST_CASE_UUID"
+    restore_first_test
+  fi
   exit 1
 }
 
@@ -78,11 +86,18 @@ run_agent() {
   fi
   # In the background, so the shell stays alive to receive signals.
   if [ -n "$__token" ]; then
+    # With job control, in a process group of its own, so that cancel_run can end all of it.
+    set -m
     ("${__command[@]}" 2>&1 | tee "$__log") &
+    set +m
   else
     "${__command[@]}" &
   fi
-  wait $!
+  __agent=$!
+  local __code=0
+  wait "$__agent" || __code=$?
+  __agent=""
+  return "$__code"
 }
 
 # Move what the finished test left out of the way of the next one.
@@ -91,6 +106,14 @@ keep_results() {
   mkdir -p "$__to"
   for __folder in test-results playwright-report; do
     [ ! -d "$__work_dir/$__folder" ] || mv "$__work_dir/$__folder" "$__to/$__folder"
+  done
+}
+
+# Put the first test's results back. The folders of the test after it must have been moved.
+restore_first_test() {
+  local __folder
+  for __folder in test-results playwright-report; do
+    [ ! -d "$__kept/$__first_test/$__folder" ] || mv "$__kept/$__first_test/$__folder" "$__work_dir/$__folder"
   done
 }
 
@@ -188,15 +211,13 @@ while [ -f "$__next_run" ]; do
   fi
 done
 
-# Every test is closed; a cancel has nothing left to report.
-trap 'exit 1' SIGTERM SIGINT
+# Every test is closed; a cancel has nothing left to report, but must find the first test's results.
+trap '' SIGTERM SIGINT
 if [ -d "$__kept" ]; then
   finish_test
+  restore_first_test
+  trap 'exit 1' SIGTERM SIGINT
   wait "${__uploads[@]}"
-  # finish_test moved the last test's folders, so the first test's can take their place.
-  for __folder in test-results playwright-report; do
-    [ ! -d "$__kept/$__first_test/$__folder" ] || mv "$__kept/$__first_test/$__folder" "$__work_dir/$__folder"
-  done
   mkdir -p "$__work_dir/test-results"
   mv "$__kept" "$__work_dir/test-results/more-tests-of-this-job"
 fi
