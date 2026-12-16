@@ -7,8 +7,8 @@
 #   - the "Post-process suites if agent did not run" step, after the agent step failed;
 #   - run-tests.sh, after a test that was handed to this job failed the same way;
 #   - the SIGINT/SIGTERM trap of run-tests.sh, with --cancelled. On a cancel or timeout the
-#     runner skips the remaining composite steps, and SIGKILLs the step about 10 s after
-#     its first signal, so the request gets one short try.
+#     step above may not run, and the runner SIGKILLs the agent step about 10 s after its
+#     first signal, so the request gets one short try.
 set -euo pipefail
 
 CANCELLED=false

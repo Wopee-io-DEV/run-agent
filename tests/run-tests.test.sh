@@ -36,6 +36,7 @@ cat > "$ROOT/bin/curl" <<'CURL'
 #!/usr/bin/env bash
 dir="$(mktemp -d "$SCENARIO/requests/XXXXXX")"
 printf '%s\n' "$@" > "$dir/args"
+if [ -f "$SCENARIO/uploads-wait" ] && grep -q -e --upload-file "$dir/args"; then touch "$SCENARIO/uploading"; sleep 3; fi
 while [ $# -gt 0 ]; do
   case "$1" in
     --upload-file) cp "$2" "$dir/body"; shift ;;
@@ -109,11 +110,23 @@ start_job() {
     done
     . "$ACTION_DIR/test-env.sh"
     _export_env_file "$GITHUB_ENV"
+    export -p > "$SCENARIO/step-env"
     exec bash "$ACTION_DIR/run-tests.sh"
   ) > "$SCENARIO/output" 2>&1 &
   JOB=$!
 }
-run_job() { start_job; wait "$JOB"; CODE=$?; }
+# The job's end, with the step that closes a run that was not reported. GitHub runs it after a
+# cancel too, and it has the environment of the job's first test.
+end_job() {
+  wait "$JOB"; CODE=$?
+  [ "$CODE" -eq 0 ] || (
+    . "$SCENARIO/step-env"
+    cd "$SCENARIO/repo" && bash "$ACTION_DIR/post-process-fallback.sh"
+  ) >> "$SCENARIO/output" 2>&1
+}
+run_job() { start_job; end_job; }
+cancel_job() { kill -TERM "$JOB"; end_job; }
+traces() { find "$SCENARIO/agent/test-results" -name trace.zip -exec cat {} +; }
 wait_for() { for _ in $(seq 100); do [ -e "$1" ] && return; sleep 0.1; done; return 1; }
 
 JOB_ENV='{"WOPEE_JOB_TOKEN": "job-token", "WOPEE_JOB_MAX_TESTS": "3", "WOPEE_EXECUTION_MODE": "strict"}'
@@ -199,12 +212,16 @@ scenario "The job is cancelled during the second test"
 payload first "$JOB_ENV" > "$SCENARIO/first.json"
 payload second '{}' > "$SCENARIO/second.json"
 echo 'next second' > "$SCENARIO/first.sh"
-echo 'touch "$SCENARIO/running"; sleep 5' > "$SCENARIO/second.sh"
+echo 'touch "$SCENARIO/running"; sleep 3; touch "$SCENARIO/still-running"' > "$SCENARIO/second.sh"
 start_job
 wait_for "$SCENARIO/running"
-kill -TERM "$JOB"; wait "$JOB"; CODE=$?
+cancel_job
 check "fails the job" is "$CODE" 1
-check "closes the second" is "$(closes | jq -r .executedTestCaseUuid)" "second"
+check "closes the second, and the first not again" is "$(closes | jq -r .executedTestCaseUuid)" "second"
+check "leaves the first's trace to upload, not the second's" is "$(traces)" "trace of first"
+check "and the first's report" has "$SCENARIO/agent/test-results/report.md" "report of first"
+sleep 3
+check "stops the agent" not test -e "$SCENARIO/still-running"
 
 scenario "The job is cancelled after the next test came, before the agent ended"
 payload first "$JOB_ENV" > "$SCENARIO/first.json"
@@ -212,9 +229,30 @@ payload second '{}' > "$SCENARIO/second.json"
 echo 'next second; touch "$SCENARIO/running"; sleep 5' > "$SCENARIO/first.sh"
 start_job
 wait_for "$SCENARIO/running"
-kill -TERM "$JOB"; wait "$JOB"
+cancel_job
 check "closes the next test, not the confirmed one" is "$(closes | jq -c '[.executedTestCaseUuid, .identifier]')" '["second","US-second:TC-second"]'
 check "does not start it" not test -f "$SCENARIO/second.env"
+check "leaves the confirmed test's trace to upload" is "$(traces)" "trace of first"
+
+scenario "The job is cancelled during its first test"
+payload first "$JOB_ENV" > "$SCENARIO/first.json"
+echo 'touch "$SCENARIO/running"; sleep 3' > "$SCENARIO/first.sh"
+start_job
+wait_for "$SCENARIO/running"
+cancel_job
+check "closes the first" is "$(closes | jq -r .executedTestCaseUuid | sort -u)" "first"
+check "leaves its trace to upload" is "$(traces)" "trace of first"
+
+scenario "The job is cancelled while the last results are sent"
+payload first "$JOB_ENV" > "$SCENARIO/first.json"
+payload second '{}' > "$SCENARIO/second.json"
+echo 'next second' > "$SCENARIO/first.sh"
+echo 'confirm; touch "$SCENARIO/uploads-wait"' > "$SCENARIO/second.sh"
+start_job
+wait_for "$SCENARIO/uploading"
+cancel_job
+check "closes none of them again" is "$(closes)" ""
+check "leaves the first's trace to upload" is "$(traces)" "trace of first"
 
 scenario "Kerberos from the repo's .env file"
 payload first "$JOB_ENV" > "$SCENARIO/first.json"
